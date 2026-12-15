@@ -1,224 +1,90 @@
+#!/usr/bin/env python3
+"""Seed estimate from classical nucleation theory (self-consistent CNT, Girshick & Chiu).
+
+Necessary for the one-way coupling: IPC is added in small quantities, so the particles
+deplete the gas Fe pool and can't grow infinitely. A single particle simulation can't know
+how many particles share the pool, so it is estimated here.
+
+Along the axis (per unit mass, see nucl_common.py):
+    S   = n_mon / n_sat,  n_sat from p_sat = 10^(11.353 - 19574/T) Pa
+    n_mon = depleted Fe pool (cnt_supersat: sum, the Fe atoms of FE..FE7)
+            or depleted X_FE*p/kT (cnt_supersat: monomer)
+    theta = sigma*s1/kT,  g* = (2 theta / 3 ln S)^3
+    J   = n_sat n_mon v1 sqrt(2 sigma/(pi m1)) exp(theta - 4 theta^3 / (27 ln^2 S))
+Counted where S > 1 and 1 < g* <= 50: each nucleus is one seed with ceil(g*) Fe atoms.
+
+Note: CNT assumes the subcritical clusters are in equilibrium with the monomer. Near the
+burner g* is 1-3 atoms, where CNT is not valid; see SRC/nuclkin.py for the kinetic estimate.
+
+Usage: python SRC/nuclest.py <case>.case    (reads <case>_results/<case>-cantera.csv and
+part_params.yaml, writes <case>_results/<case>-nuclest.csv and nuclest_<case>.png)
+"""
+import sys
+
 import numpy as np
-import sys
-import matplotlib.pyplot as plt
-from scipy.signal import savgol_filter
-from random import random
-import matplotlib
-import sys
-import math as mt
 
-######################################################################################################
-# THIS CODE ESTIMATES THE NUMBER OF PARTICLE PRECURSOR SEEDS
-# Necessary for the one way coupling. Rationale: IPC is added in small quantities, creation of particles
-# depletes the Fe reservoir in the gas such that the particles can't grow infinitely. To account for this
-# effect in a single particle simulation, we need to estimate the total partciles population.
-######################################################################################################
+import nucl_common as nc
 
-# Set basic constants
-PI  = 3.14159265359             # Pi
-N_A = 6.02214129e+23            # Avogadro number           in 1/mol CAUTION: cantera uses kg and kmol!
-R_m = 8.3145                    # Univ. gas const.          in J/mol/K
-k_B = R_m / N_A                 # Boltzmann const. 1.38e-23 in m^2*kg/s^2/K or J/K
+# Fe cluster properties (unchanged from the original estimate)
+r1 = 1.6e-10                    # molecule radius
+m1 = nc.m1_Fe
+v1 = 4 / 3 * nc.PI * r1**3
+s1 = 4 * nc.PI * r1**2
 
-# Material constants - Fe
-m_a_Fe = 55.845e-3              # molar mass
-rho_Fe = 7874.0                 # density
-r1 = 1.6e-10                    # Molecule radius
 
-# Determine molecule properties like diameter, area, volume...
-# Option 1: using predefined molecule radius r1
-m1 = m_a_Fe / N_A
-v1=4/3*PI*r1**3
-s1=4*PI*r1**2
-d1=2*r1
-# Option 2: using bulk properties
-#v1 = m1 / rho_Fe 
-#r1 = (v1 * 3.0/4.0 / PI)**(1.0/3.0)
-#d1 = r1 * 2
-#s1 = 4*PI*r1**2
+def cnt_rates(fl, pool, supersat):
+    T, P = fl['T'], fl['pressure']
+    ntot = P / (nc.k_B * T)
+    n_prof = nc.pool_profile(fl, pool)
+    n_fe1 = fl['X_FE'] * ntot
+    n_sat = 10**(11.353 - 19574.0 / T) / (nc.k_B * T)
+    sigma = 2.40328 - 2.85e-4 * T                       # surface tension of Fe, N/m
+    theta = sigma * s1 / (nc.k_B * T)
 
-# Read the current flame case
-case_base_name = sys.argv[1]
-case = case_base_name.split('.')[0]
-colour = 'royalblue'
+    def rates(i, f, phi):
+        n_mon = f * (n_prof[i] if supersat == 'sum' else n_fe1[i])
+        if n_mon <= n_sat[i]:
+            return dict(J_N=0.0, J_Fe=0.0, g_star=np.nan, S=n_mon / n_sat[i])
+        lnS = np.log(n_mon / n_sat[i])
+        g = (2.0 * theta[i] / (3.0 * lnS))**3
+        if not (1.0 < g <= 50.0):
+            return dict(J_N=0.0, J_Fe=0.0, g_star=g, S=n_mon / n_sat[i])
+        J = (n_sat[i] * n_mon * v1 * np.sqrt(2.0 * sigma[i] / (nc.PI * m1))
+             * np.exp(theta[i] - 4.0 * theta[i]**3 / (27.0 * lnS**2)))
+        return dict(J_N=J, J_Fe=J * np.ceil(g), g_star=g, S=n_mon / n_sat[i])
 
-# Read Cantera file: basic flame quantities
-head_x = ['grid','T','density','velocity']
-# Read Cantera file: Set which species should be considered as Fe particle monomers?
-head_y = ['X_FE7','X_FE6','X_FE5','X_FE4','X_FE3','X_FE2','X_FE']#,'X_FEC4O4','X_FEC3O3','X_FEC2O2','X_FECO','X_FE2CO','X_FE3CO','X_FEO','X_FEOH','X_FEO2H2','X_FEO2','X_FEH','X_FEOOH','X_FE4CO','X_FE5CO','X_FE6CO','X_FE7CO','X_FE2C2O2','X_FE3C2O2','X_FE2C3O3','X_FE2OOOH','X_FE2OO2H2']
-# How much Fe in a species?
-factor = [7, 6, 5, 4, 3, 2, 1]#,1,1,1,1,2,3,1,1,1,1,1,1,4,5,6,7,2,3,2,2,2] 
+    return rates
 
-# Create visualisation figures
-# Create 2x2 grid
-fig, axes = plt.subplots(2, 2, figsize=(16, 12), dpi=100)
-# Assign each subplot
-ax1, bx1, cx1, dx1 = axes.flatten()
-# Tick params
-for ax in [ax1, bx1, cx1, dx1]:
-    ax.tick_params(axis='both', which='major', labelsize=24)
-    ax.set_xlabel('DFB / mm', color='black', fontsize=18)
-    ax.set_xlim([0, 8])
-# Y labels
-ax1.set_ylabel('Critical cluster size / -', fontsize=18)
-ax1.set_ylim([0, 20])
-bx1.set_ylabel(r'Number density of Fe monomers / #/m$^3$', fontsize=18)
-cx1.set_ylabel(r'Instantaneous nascent nuclei / 1/m$^3$', fontsize=18)
-dx1.set_ylabel(r'Cumulative nuclei / 1/m$^3$', fontsize=18)
-# Logarithmic scales
-dx1.set_yscale('log')
 
-# Read the grid, velocity, species concentration and temperature data from cantera file
-infile = case + "_results/" + case + '-cantera.csv'
-# 1D sim data
-header = np.genfromtxt(infile, delimiter=',',  dtype = None, encoding =None , comments = '#', max_rows = 1)
-x_indx = np.in1d(header,head_x).nonzero()[0]
-x,v,T,rho = np.genfromtxt(infile, delimiter=',', comments='#', skip_header = 1, usecols=x_indx).T
+def main():
+    case_file = sys.argv[1]
+    case = nc.case_name(case_file)
+    cv = nc.read_case(case_file)
+    conf = nc.load_conf()
+    est = nc.estimator_conf(conf)
+    pool = nc.fe_pool(conf)
+    supersat = est['cnt_supersat']
+    if supersat not in ('sum', 'monomer'):
+        raise ValueError(f"cnt_supersat must be 'sum' or 'monomer', not {supersat!r}")
 
-# Set the nucleation species array 
-tot_y = np.zeros((len(T)))
-for i, val in enumerate(head_y):
-    y_indx = np.in1d(header,val).nonzero()[0]
-    y = np.genfromtxt(infile, delimiter=',', comments='#',skip_header = 1, usecols=y_indx).T
-    if val == 'X_FEC5O5':
-        tot_y = y
-        mode = 0
-    else:
-        tot_y += y*factor[i]
-        mode = 1
+    fl = nc.load_flame(f'{case}_results/{case}-cantera.csv')
+    res = nc.integrate(fl, pool, cnt_rates(fl, pool, supersat))
+    idx = nc.start_index(res['J_N'], float(cv.get('nucl_start_pos', 0.3)))
+    x = fl['grid']
 
-# Calculate saturation equilibrium concentration of monomers
-p_sat = 10**(11.353 - 19574.0 / T)      # vapour pressure
-n_sat = p_sat / k_B / T                 # monomers concentration from ideal gas 
+    nc.write_nuclest(f'{case}_results/{case}-nuclest.csv', x, res['N'], res['Fe_nucl'], idx,
+                     f'cnt (S from {supersat})')
+    nc.plot(f'{case}_results/nuclest_{case}.png', x, res, idx, f'{case}: CNT, S from {supersat}',
+            panel4=('Critical cluster size g* / - (where counted)',
+                    np.where(res['J_N'] > 0, res['g_star'], np.nan), {}))
 
-# Actual monomers concentration
-if mode == 0:
-    N_permass = tot_y * 3000 / k_B / T / rho
-    Delta_N = N_permass[0] - N_permass
-    n_mon = Delta_N * rho
+    k = np.argmax(res['n_prof'])
+    print(f"\nCNT (S from {supersat}): start at {x[idx]*1e3:.3f} mm (index {idx}), "
+          f"{float(cv.get('nucl_start_pos', 0.3))*100:.0f} % of max seed rate")
+    print(f"  at the end: N = {res['N'][-1]:.3e} 1/m3, Fe in nuclei = {res['Fe_nucl'][-1]:.3e} 1/m3 "
+          f"({res['Fe_nucl'][-1]/res['n_prof'][k]*100:.1f} % of the max. profile pool, "
+          f"{res['n_prof'][k]:.3e} 1/m3 at {x[k]*1e3:.2f} mm), pool left {res['f_pool'][-1]*100:.1f} %\n")
 
-elif mode == 1:
-    n_mon = tot_y * 3000 / k_B / T
 
-# Saturation ratio
-Sat = n_mon/n_sat
-# Surface energy (tension) dependence on the temperature 
-sigma = 2.40328 - 2.85 * 1e-4 * T
-# Dimensionless surface tension
-theta = sigma * s1 / k_B / T
-# Number of molecules in a critical cluster
-g_star = (2.0*theta/3.0/np.log(Sat))**3
-# Critical diameter
-d_star = (g_star * v1 * 3.0/4.0 / PI) ** (1.0/3.0) * 2
-
-# Saturation ratio - alternative: correction of the saturation equilibrium concentration of monomers:
-#   - both surface tension (sigma) and saturation concentration (n_sat) can depend on the size of the critical cluster
-#   - since they depend on each other, they have to be calculated iteratively
-# Surface tension correction for small sizes of droplets (Tolman correction)
-#    sigma_tolman = sigma / (1 + 4 * 0.1 * 1e-9 / d_star)
-#    theta_tolman = sigma_tolman * s1 / k_B / T
-#    g_star = (2.0*theta_tolman/3.0/np.log(Sat))**3
-#    d_star = (g_star * v1 * 3.0/4.0 / PI) ** (1.0/3.0) * 2
-#    r_star = d_star / 2.
-#    Sat = np.exp(2 * sigma_tolman * m1 / (k_B * T * rho_Fe * r_star))
-#    g_star = (2.0*theta_tolman/3.0/np.log(Sat))**3
-#    n_sat = n_mon / Sat
-
-# Number of molecules in a critical cluster - ceiling
-g_star_ceil = np.int_(np.ceil(g_star))
-
-# Initialise nucleation arrays
-Nk_star = np.zeros((50))        # Number of seeds per cluster size (capped at 50 atoms per nucleus)
-Jk_star = [0.,0.]               # Instantaneous nucleation rate (two zeros needed for the velocity integration)
-Nk_star_corr = [0.]             # Number of seeds along the axis (normalised to clusters of size 8)
-Nk_star_cum = [0.]              # Cumulative number of seeds 
-
-# Save output
-lines = []
-lines.append(f"{x[0]},0.0\n")
-
-#########################
-# Start actual nucleation estimation
-# Open the nucleation output file
-with open(case + "-nuclest.csv", "w") as file_c:
-    
-    # Write the x coordinate
-    file_c.write(f"{x[0]},0.0\n")
-
-    i=0
-    j=0
-    # Iterate over x axis:
-    for x_i in x[1:]:
-        
-        i+=1
-        # Stop the simulation if the array is decreasing (last three terms decreasing) and term is smaller than 1 promile of the maximum value
-        if Jk_star[-2] > Jk_star[-1]: 
-            if Jk_star[-3] > Jk_star[-2]:
-                if Jk_star[-1] < (0.001* max(Jk_star)):
-                   lines.append(f"{x_i},{Nk_star_cum[-1]}\n")
-                   continue
-        
-        j+=1
-        # Instantaneous nucleation rate (classical nucleation)
-        Jk_star_cur = n_sat[i] * n_mon[i] * v1 * (2.0 * sigma[i] / PI / m1)**0.5 * np.exp(theta[i] - (4.0*theta[i]**3.0/27.0/(np.log(Sat[i]))**2))
-#            Jk_star_cur = n_sat[i] * n_mon[i] * v1 * (2.0 * sigma_tolman[i] / PI / m1)**0.5 * np.exp(theta_tolman[i] - (4.0*theta_tolman[i]**3.0/27.0/(np.log(Sat[i]))**2)) # alteranative using tolman correction
-        # Add to the array
-        Jk_star.append(Jk_star_cur)
-
-        # Derive the time change from delta x and velocity
-        time = (x_i - x[i-1])/(0.5*(v[i]+v[i-1]))
-        
-        # Calculate nuclei if size between 1 and 50 atoms
-        if g_star[i] <= 50 and g_star[i] > 1.0:
-
-            # Number of nuclei (and append to the array)
-            Nk_star[g_star_ceil[i]-1] += Jk_star_cur * g_star[i]/g_star_ceil[i] * time
-            Nk_star_corr.append(Jk_star_cur * g_star[i]/g_star_ceil[i]/8. * time)
-        
-            # Correct the number of monomers and nucleation size in the next timestep (depletion of gas Fe)
-            n_mon[i+1] -= Jk_star_cur * g_star[i] * time 
-            Sat[i+1] = n_mon[i+1]/n_sat[i+1]
-            g_star[i+1] = (2.0*theta[i+1]/3.0/np.log(Sat[i+1]))**3
-            g_star_ceil[i+1] = np.int_(np.ceil(g_star[i+1]))
-        
-        else:
-            # Append no nucleation
-            Nk_star_corr.append(0)
-        
-        # Calculate cumulative nucleation seeds
-        Nk_star_cum.append(Nk_star_cum[-1] + Nk_star_corr[-1])
-        
-        # Write results
-        lines.append(f"{x[i]},{Nk_star_cum[-1]}\n")
-
-# Remove the first artificial 0
-Jk_star.pop(0)
-
-# Determine the starting position (at % of maximum nucleation rate)
-with open(case_base_name) as f:
-    for line in f:
-        line = line.split("#", 1)[0].strip()
-        if line.startswith("nucl_start_pos"):
-            start_pos_scale = float(line.split()[1])
-            break
-threshold = start_pos_scale * max(Jk_star)
-for idx,val in enumerate(Jk_star):
-    if val > threshold:
-        print(f"\nSimulation start position at {start_pos_scale*100}% of maximum nucleation rate:\n\t\t\t{x[idx]} mm (Index: {idx})\n")
-        break
-
-# Open the nucleation output file and write results
-with open(case + "_results/" + case + "-nuclest.csv", "w") as file_c:
-    file_c.write(f"# Start position index: {idx} \n")
-    file_c.writelines(lines)
- 
-# Plot nucleation estimate
-ax1.plot(x*1e3, g_star_ceil, '-', color=colour,linewidth=6)
-bx1.plot(x[:j+1]*1e3, n_mon[:j+1], '-', color=colour, linewidth=6)
-cx1.plot(x[:j+1]*1e3, Nk_star_corr, '-', color=colour, linewidth=6)
-dx1.plot(x[:j+1]*1e3, Nk_star_cum, '-', color=colour, linewidth=6)
-
-fig.tight_layout()
-plt.show()
-plt.close()
-fig.savefig(f'{case}_results/nuclest_{case}.png')
+if __name__ == '__main__':
+    main()

@@ -47,7 +47,12 @@ fi
 # Step 5: Run Python scripts: solve Cantera flame and estimate number of seeds
 python flame.py $case_file
 echo "Flame results file saved!"
-python SRC/nuclest.py "$case_file"
+nucl_method=$(awk '$1=="nucl_method"{print $2}' "$case_file")
+case "${nucl_method:-cnt}" in
+    cnt)     python SRC/nuclest.py "$case_file" ;;
+    kinetic) python SRC/nuclkin.py "$case_file" ;;
+    *) echo "Error: unknown nucl_method '$nucl_method' (cnt or kinetic)" >&2; exit 1 ;;
+esac
 echo "Number of seeds estimated and saved to file!"
 
 # Step 6: Copy the case file, T-of-x and so on

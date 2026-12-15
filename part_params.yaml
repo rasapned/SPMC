@@ -40,6 +40,14 @@ nucleation:
   removed_species:
     - name: FE2O3(s)    # Remove Fe contained within this species from the Fe pool
       factor: 2         # 2 Fe atoms 
+  # Seed estimate (prerun.sh), method set by nucl_method in the .case file:
+  #   cnt: SRC/nuclest.py, kinetic: SRC/nuclkin.py. Both use added_species as the gas Fe pool.
+  estimator:
+    cnt_supersat: sum   # cnt: supersaturation from the whole pool (sum: k*X_FEk) or from X_FE only (monomer)
+    n_crit: auto        # kinetic: min. Fe atoms of a nucleating collision FEi+FEj (auto: particle.initial.n_Fe)
+    diameters: mechanism # kinetic: cluster collision diameters from the yaml_file transport data (mechanism, as SPMC and ember) or bulk Fe density (bulk)
+    growth: true        # kinetic: clusters condensing onto the seeds also deplete the pool inside the estimator
+    kelvin: false       # kinetic: Kelvin limit on nucleating collisions (as ember kelvinLimit)
 
 # Fe evaporation data
 evaporation:

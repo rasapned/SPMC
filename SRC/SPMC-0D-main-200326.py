@@ -70,6 +70,7 @@ with open('part_params.yaml', 'r') as f:
 
 # Particle parameters
 ni_FE_pMC    = int(conf['particle']['initial']['n_Fe'])         # initial number of metal atoms
+ni_FE_init   = ni_FE_pMC                                         # initial no. of metal atoms (for the Fe depletion)
 ni_O_pMC     = int(conf['particle']['initial']['n_O'])          # initial number of oxygen
 if conf['particle']['initial']['T_p'] == 'auto':               # Determine initial particle temperature:
     T_pMC    = f_T[0]                                                  # Same at gas (automatic)
@@ -175,6 +176,7 @@ if conf['MC_params']['z_max'] == 'auto':                    # MC sim. until z_ma
     t_max    = f_time[-1]                                       # Same as last Cantera flame point
 else:
     z_max    = float(conf['MC_params']['z_max'])                 # Read the value    
+    t_max    = np.interp(z_max, f_z, f_time)                     # Time at z_max
 MBD_points  = int(conf['MC_params']['MBD_points'])      # Maxwell-Boltzmann func. distribution resolution
 MBD_width   = float(conf['MC_params']['MBD_width'])     # Distribution width (multiple of mean molecule speed)
 MBD_deltaT  = float(conf['MC_params']['MBD_deltaT'])    # max. temp. deviation from current before recalculating Maxwell-Botzmann
@@ -190,8 +192,11 @@ with open(nuclest_file) as f:
 # (prevents particle extinction in unfavourable growth conditions)
 start_idx = int(first_line.split(":")[1].strip())
 
-# Read estimated number of monomers (nuclei)
-f_z_nucl, ni_mono = np.genfromtxt(str(nuclest_file), delimiter=',', comments='#').T # np.ndarray.T stands for 'transpose'
+# Read the estimated seeds (number density) and the Fe atoms locked in them when they nucleated
+# (columns x, N_seeds, Fe_nucl; old 2-column files: every seed holds ni_FE_init atoms)
+nucl_data = np.genfromtxt(str(nuclest_file), delimiter=',', comments='#', ndmin=2)
+f_z_nucl, ni_mono = nucl_data[:, 0], nucl_data[:, 1]
+fe_nucl = nucl_data[:, 2] if nucl_data.shape[1] > 2 else ni_mono * ni_FE_init
 
 ################### READ NUCLEATION FILE END ##################################
 
@@ -343,18 +348,21 @@ while (z<z_max):
     T_g = np.interp(t, f_time, f_T)             # Gas temp
     P_g = np.interp(t, f_time, f_P)             # Pressure
     z = np.interp(t, f_time, f_z)               # Grid position
-    n_FE_seeds = np.interp(t, f_time, ni_mono)  # Seeds
+    n_FE_seeds = np.interp(z, f_z_nucl, ni_mono)    # Seeds
+    n_FE_nucl  = np.interp(z, f_z_nucl, fe_nucl)    # Fe atoms that went into the seeds when they nucleated
     
     # Set current gas state (to get correct thermo data)
     gas.TP = T_g, P_g
     
-    # Update gas metal concentration (Fe depletion/coupling)
-    Fe_depl = n_FE_seeds * ni_FE_pMC
+    # Update gas metal concentration (Fe depletion/coupling): Fe in the nuclei plus the growth
+    # of every seed, assumed equal to the growth of the tracked particle (monodisperse)
+    Fe_depl = n_FE_nucl + n_FE_seeds * max(ni_FE_pMC - ni_FE_init, 0)
     
     for s in range(len(SOI)):
         s_SOI    = gas.species_index(SOI[s].name)               # species name
         X_g[s]   = np.interp(t, f_time, f_X[s])                 # species mol. frac.
-        n_g[s]   = P_g / T_g / k_B * X_g[s] - (s==0)*Fe_depl    # convert to no. of molecules
+        n_g[s]   = P_g / T_g / k_B * X_g[s] - (s==metal_idx)*Fe_depl    # convert to no. of molecules
+        n_g[s]   = max(n_g[s], 0.0)                             # the pool cannot go negative
         cp_g[s]  = gas.species(s_SOI).thermo.cp(T_g) / W_g[s]   # specific heat 
 
     #''''''''''''''''''''''''''''''''''''
