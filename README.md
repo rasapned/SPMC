@@ -69,6 +69,25 @@ To use ember instead of Cantera for the gas phase:
 
     python SRC/gas2spmc.py <ember run>/profNow.h5 <mechanism of the run>.yaml <case>_results/<case>-cantera.csv
 
+## Particle energy
+
+The `energy` block of `part_params.yaml` selects how reactions heat the particle. If a key is missing, its legacy setting is used.
+
+- `model: legacy` takes the heat from `Hr`, `Hr_surplus` and `energy_mode` of each collision, and `H_evap` for evaporation. These values were set one by one, so a closed cycle such as H2O oxidation followed by H2 reduction leaves +139 kJ/mol in the particle, although nothing changes in the gas.
+- `model: thermo` derives every heat from enthalpies. The heat equals h(incident molecule) − h(gas products), minus the change of the particle formation enthalpy, all at T_p.
+  - The gas enthalpies come from the mechanism. Each collision lists its `products`, and the elements are checked at start-up.
+  - The particle formation enthalpy is per Fe atom, piecewise linear in O/Fe (`oxide_OFe`, `oxide_Hf`). The default table has dilute O up to O/Fe 0.25 at 3.39 eV per O vs ½O2 (DFT, O on Fe(110): Ossowski & Kiejna, Surf. Sci. 2015; Liu et al., PCCP 2015), then bulk FeO, Fe3O4 and Fe2O3 (JANAF). The particle is assumed liquid and well mixed, so the heats depend only on the overall O/Fe. An optional surface energy σ·area can be added (`surface_energy`).
+  - O2 adsorbs dissociatively: both O atoms stay on the particle (`addO: 2`). With H2 reduction this closes the surface-catalysed 2H2 + O2 → 2H2O cycle, which heats the particle by the real reaction heat.
+  - Any closed cycle releases exactly the heat of the net gas reaction. For example, O oxidation followed by H reduction gives O + H → OH, +443 kJ/mol.
+  - Added and removed atoms keep their sensible energy.
+  - Evaporation removes FeO(g) at T_p.
+  - With `endothermic_barrier: true`, the activation temperature of an endothermic reaction is raised to its endothermicity (detailed balance). H reduction, H2 reduction and OH etching are endothermic for bulk iron oxide.
+  - A reaction is rejected if the particle does not hold the energy it takes.
+- `accommodation: rotational` exchanges 2k (translation) plus k/2 per rotational degree of freedom per collision. The legacy `(4+shape)/2 k` gives 2.5k for linear and 3k for nonlinear molecules.
+- `particle.material.C_p_mode: atom` gives every atom `c_atom` k_B (3: Dulong–Petit). Legacy `mass` uses C_p per kg, which gives O atoms about 6× too little heat capacity.
+- `nucleation.pool_collisions: clusters` lets each FEk of the pool collide with its own mass and transport diameter, adding k Fe atoms. With `monomer` (legacy), the whole pool collides as Fe atoms.
+- `evaporation.sampling: poisson` draws the number of evaporation events in a time step. Legacy `trunc` takes int(ndot·dt), which is almost always 0.
+
 ## Requirements
 
 - Python 3.x

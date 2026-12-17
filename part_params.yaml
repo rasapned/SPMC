@@ -13,7 +13,9 @@ particle:
     rho_fe: 7800.0      # Fe density (kg/m^3)
     rho_fe2o3: 5400.0   # Fe2O3 density (linear interpolation of particle density vs. oxidation level) (kg/m^3)
     pST_max: 1.5        # maximum O/Fe ratio (max. [p]article [ST]oichiometry)
-    C_p: 400.0          # Specific heat capacity of the particle (kJ/mol)
+    C_p: 400.0          # Specific heat capacity of the particle (J/kg/K), C_p_mode mass
+    C_p_mode: atom      # mass: C_p per kg (legacy), atom: c_atom per atom (Fe and O alike)
+    c_atom: 3.0         # heat capacity per atom in k_B (3: Dulong-Petit)
     epsilon_p: 4.0e-8   # Particle emissivity
 
 # Nucleation gas reservoir properties
@@ -40,6 +42,8 @@ nucleation:
   removed_species:
     - name: FE2O3(s)    # Remove Fe contained within this species from the Fe pool
       factor: 2         # 2 Fe atoms 
+  pool_collisions: clusters  # monomer: the whole pool collides as Fe atoms (legacy), clusters: each FEk of added_species
+                             # collides with its own mass and diameter and adds k Fe atoms (copy of the metal stick entry)
   # Seed estimate (prerun.sh), method set by nucl_method in the .case file:
   #   cnt: SRC/nuclest.py, kinetic: SRC/nuclkin.py. Both use added_species as the gas Fe pool.
   estimator:
@@ -55,6 +59,22 @@ evaporation:
   A_evap: 4.9e5         # Arrh. fit preexponential factor 
   T_Aevap: 19500.0      # Arrh. fit activation temperature
   relax: 0.1            # Evaporation relaxation factor 
+  sampling: trunc       # events per time step: trunc = int(ndot*dt) (legacy, almost never fires), poisson = Poisson draw
+
+# Particle energy bookkeeping
+energy:
+  model: thermo         # legacy: heat = Hr (Hr_surplus, energy_mode) of the collision list
+                        # thermo: heat = h(incident) - h(products) - change of the particle formation enthalpy, at T_p,
+                        #         so every closed cycle (e.g. oxidation + reduction) releases exactly the gas-phase reaction heat;
+                        #         atoms keep their sensible energy when added/removed. Hr, Hr_surplus, energy_mode, H_evap unused
+  accommodation: rotational  # legacy: (4+shape)/2 k (T_p - T_molecule), rotational: 2k translation + k/2 per rotational DoF
+  keep_T_on_mass_change: false  # legacy model only: added/removed atoms at T_p (thermo always does this)
+  T_ref: 298.15         # reference temperature of the formation enthalpies (K)
+  # particle formation enthalpy per Fe atom vs O/Fe, piecewise linear: Fe, FeO, Fe3O4, Fe2O3 (NIST-JANAF, kJ/mol)
+  oxide_OFe: [0.0, 0.25, 1.0, 1.3333333, 1.5]
+  oxide_Hf:  [0.0, -81.75, -272.04, -373.63, -412.75]   # 0-0.25: dilute O, 3.39 eV per O vs 1/2 O2 (Ossowski 2015, Liu 2015); then bulk FeO, Fe3O4, Fe2O3 (JANAF)
+  surface_energy: 0.0   # J/m2, adds sigma*area to the particle enthalpy (smaller binding for small particles), 0: bulk
+  endothermic_barrier: true  # thermo: activation temperature raised to the endothermicity of the reaction (detailed balance)
 
 # Collisions (elastic and inelastic)
 collisions:
@@ -64,26 +84,28 @@ collisions:
   - name: Fe           # incident species name
     shape: 0           # no. of rotational DoF -1 (0: monatomic (1 rotational DoF))
     T_a: 0.0           # Activation temperature (K)
-    Hr: 120000.0       # Enthalpy change (J/mol) 
+    Hr: 118000.0       # Enthalpy change (J/mol): Fe-Fe bond (Luo)
     energy_mode: surf_partner   # surf_partner: different energy value if gas molec. hits oxygen at the surface
-    Hr_surplus: 289000.0        # Additional energy if oxygen hit at the surface  
+    Hr_surplus: 289000.0        # Additional energy if oxygen hit at the surface: Hr + Hr_surplus = 407 kJ/mol, Fe-O bond (Luo)
     collision_type: stick        # collision type: stick (molecule always adheres to the particle) 
     star: n            # collision type symbol (n: nucleation (heterogenous))
     addO: 0            # collision outcome: no. of oxygen atoms added to the particle
     addFE: 1           # collision outcome: no. of Fe atoms added to the particle
+    products: []       # gas products (energy model thermo)
 
   # O2 oxidation
-  # Fe[x]O[y](p) + O2(g) => Fe[x]O[y+1](p) (+ O(g))
+  # Fe[x]O[y](p) + O2(g) => Fe[x]O[y+2](p)   (dissociative: both O atoms stay)
   - name: O2           # incident species name
     shape: 1           # no. of rotational DoF -1 (1: linear (2 rotational DoF))
     T_a: 1000.0        # Activation temperature (K)
-    Hr: 160000.0       # Enthalpy change (J/mol) 
+    Hr: 818000.0       # Enthalpy change (J/mol): 2 x Hr(O) - 498 kJ/mol (O2 bond)
     energy_mode: pST_lin_interp # different energy value depending on the particle stoichiometry, linearly int. between 0-1 oxidation level
-    Hr_surplus: 289000.0        # Additional energy at maximum oxidation level 
+    Hr_surplus: 266667.0        # Hr - O/(Fe+O)*Hr_surplus: 818 kJ/mol at Fe to 658 kJ/mol at Fe2O3
     collision_type: oxi          # collision type: oxi (reacts with available Fe at the part. surface)
     star: o            # collision type symbol (o: oxidation)
-    addO: 1            # collision outcome: no. of oxygen atoms added to the particle 
+    addO: 2            # collision outcome: no. of oxygen atoms added to the particle 
     addFE: 0           # collision outcome: no. of Fe atoms added to the particle
+    products: []        # gas products (energy model thermo)
 
   # O oxidation
   # Fe[x]O[y](p) + O(g) => Fe[x]O[y+1](p)
@@ -92,11 +114,12 @@ collisions:
     T_a: 0.0           # Activation temperature (K)
     Hr: 658000.0       # Enthalpy change (J/mol) 
     energy_mode: pST_lin_interp # different energy value depending on the particle stoichiometry, linearly int. between 0-1 oxidation level
-    Hr_surplus: 289000.0        # Additional energy at maximum oxidation level 
+    Hr_surplus: 133333.0        # Hr - O/(Fe+O)*Hr_surplus: 658 kJ/mol at Fe to 578 kJ/mol at Fe2O3
     collision_type: oxi          # collision type: oxi (reacts with available Fe at the part. surface)
     star: o            # collision type symbol (o: oxidation)
     addO: 1            # collision outcome: no. of oxygen atoms added to the particle 
     addFE: 0           # collision outcome: no. of Fe atoms added to the particle
+    products: []       # gas products (energy model thermo)
 
   # H2O oxidation
   # Fe[x]O[y](p) + H2O(g) => Fe[x]O[y+1](p) (+ OH(g))
@@ -108,6 +131,7 @@ collisions:
     star: o            # reaction type symbol (o: oxidation)
     addO: 1            # reac. outcome: no. of oxygen atoms added to the particle
     addFE: 0           # reac. outcome: no. of Fe atoms added to the particle
+    products: [H2]       # gas products (energy model thermo)
 
   # H2 reduction
   # Fe[x]O[y](p) + H2(g) => Fe[x]O[y-1](p) (+ H2O(g))
@@ -119,6 +143,7 @@ collisions:
     star: r           # collision type symbol (r: reduction)
     addO: -1           # collision outcome: no. of oxygen atoms added to the particle 
     addFE: 0           # collision outcome: no. of Fe atoms added to the particle
+    products: [H2O]       # gas products (energy model thermo)
 
   # H reduction
   # Fe[x]O[y](p) + H(g) => Fe[x]O[y-1](p) (+ OH(g))
@@ -130,6 +155,7 @@ collisions:
     star: r            # collision type symbol (r: oxidation)
     addO: -1           # collision outcome: no. of oxygen atoms added to the particle 
     addFE: 0           # collision outcome: no. of Fe atoms added to the particle
+    products: [OH]       # gas products (energy model thermo)
 
   # OH etching
   # Fe[x]O[y](p) + OH(g) => Fe[x-1]O[y](p) (+ FeOH(g))
@@ -141,6 +167,7 @@ collisions:
     star: et           # collision type symbol (et: etching)
     addO: 0            # collision outcome: no. of oxygen atoms added to the particle 
     addFE: -1          # collision outcome: no. of Fe atoms added to the particle
+    products: [FEOH]       # gas products (energy model thermo)
 
   # AR elastic
   # Fe[x]O[y](p) + Ar(g) => Fe[x]O[y](p) (+ AR(g))
