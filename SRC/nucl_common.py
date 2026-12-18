@@ -34,7 +34,7 @@ R_m = 8.3145                    # J/mol/K
 k_B = R_m / N_A                 # J/K
 m_a_Fe = 55.845e-3              # kg/mol
 m1_Fe = m_a_Fe / N_A            # kg, one Fe atom
-rho_Fe = 7874.0                 # kg/m3, bulk Fe
+rho_Fe = 7000.0                 # kg/m3, liquid Fe (default; liquid_fe_density reads part_params.yaml)
 
 DEFAULT_POOL = [('FE', 1), ('FE2', 2), ('FE3', 3), ('FE4', 4), ('FE5', 5), ('FE6', 6), ('FE7', 7)]
 
@@ -62,12 +62,24 @@ def load_conf(path='part_params.yaml'):
 
 def estimator_conf(conf):
     """nucleation.estimator block of part_params.yaml, with defaults."""
-    est = dict(cnt_supersat='sum', n_crit='auto', diameters='mechanism', growth=True, kelvin=False)
+    est = dict(cnt_supersat='sum', cnt_seed='merge', n_crit='auto', diameters='mechanism', growth=True, kelvin=False)
     est.update((conf.get('nucleation') or {}).get('estimator') or {})
     if est['n_crit'] == 'auto':
         est['n_crit'] = int(conf['particle']['initial']['n_Fe'])
     est['n_crit'] = int(est['n_crit'])
     return est
+
+
+def liquid_fe_density(conf):
+    """Liquid Fe density (kg/m3), the one SPMC uses: particle.material.rho_liquid at O/Fe 0,
+    else evaporation.hk.Fe.rho, else 7000."""
+    liq = ((conf.get('particle') or {}).get('material') or {}).get('rho_liquid') or {}
+    if liq.get('rho'):
+        if float(liq.get('OFe', [0.0])[0]) != 0.0:
+            raise ValueError('particle.material.rho_liquid: OFe must start at 0 (pure Fe)')
+        return float(liq['rho'][0])
+    hk_fe = (((conf.get('evaporation') or {}).get('hk') or {}).get('Fe') or {})
+    return float(hk_fe.get('rho', rho_Fe))
 
 
 def fe_pool(conf):

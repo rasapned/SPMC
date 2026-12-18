@@ -79,6 +79,32 @@ metal_spec  = str(conf['particle']['initial']['metal_spec'])   # name of the par
 rho_p_fe    = float(conf['particle']['material']['rho_fe'])    # Metal density
 rho_p_fe2o3 = float(conf['particle']['material']['rho_fe2o3']) # Maximum metal oxidation species density
 pST_max     = float(conf['particle']['material']['pST_max'])   # maximum oxygen/metal ratio
+# Particle density: linear (legacy): rho_fe -> rho_fe2o3 linear in O/Fe up to pST_max;
+# liquid: well-mixed liquid, molar volume per Fe atom interpolated between the liquid compounds of rho_liquid
+dens_model  = str(conf['particle']['material'].get('density_model', 'linear'))
+liq_conf    = conf['particle']['material'].get('rho_liquid') or {}
+liq_OFe     = np.array(liq_conf.get('OFe', [0.0, 1.0, 1.5]), dtype=float)           # Fe, FeO, Fe2O3
+liq_rho     = np.array(liq_conf.get('rho', [7000.0, 4600.0, 4200.0]), dtype=float)  # kg/m3
+if dens_model not in ('linear', 'liquid'):
+    raise ValueError(f"particle.material.density_model: '{dens_model}' is not one of ('linear', 'liquid')")
+if len(liq_OFe) != len(liq_rho) or len(liq_OFe) < 2 or liq_OFe[0] != 0.0 or np.any(np.diff(liq_OFe) <= 0):
+    raise ValueError("particle.material.rho_liquid: OFe must start at 0, increase, and match rho in length")
+M_Fe_mol, M_O_mol = 55.845e-3, 15.999e-3                                             # kg/mol
+liq_V       = (M_Fe_mol + liq_OFe*M_O_mol) / liq_rho                                 # m3 per mol of Fe
+
+def liquid_density(pST):
+    ''' density of the liquid Fe-O mixture at O/Fe = pST: molar volume per Fe atom linear between the
+        compounds of rho_liquid (ideal mixing), linearly extrapolated above the last point '''
+    if pST <= liq_OFe[-1]:
+        V = np.interp(pST, liq_OFe, liq_V)
+    else:
+        V = liq_V[-1] + (liq_V[-1] - liq_V[-2]) / (liq_OFe[-1] - liq_OFe[-2]) * (pST - liq_OFe[-1])
+    return (M_Fe_mol + pST*M_O_mol) / V
+
+def particle_density(pST):
+    if dens_model == 'liquid':
+        return liquid_density(pST)
+    return rho_p_fe - (rho_p_fe - rho_p_fe2o3)*pST/pST_max
 C_pMC       = float(conf['particle']['material']['C_p'])       # particle specific heat capacity (J/kg/K, C_p_mode mass)
 C_p_mode    = str(conf['particle']['material'].get('C_p_mode', 'mass'))      # mass: C_p*M, atom: c_atom*k_B per atom
 c_atom      = float(conf['particle']['material'].get('c_atom', 3.0)) * k_B   # heat capacity per atom (J/K)
@@ -87,6 +113,17 @@ epsilon_p   = float(conf['particle']['material']['epsilon_p']) # particle emissi
 # Gas metal reservoir properties (nucleation properties)
 nucl_mode   = str(conf['nucleation']['mode'])
 pool_coll   = str(conf['nucleation'].get('pool_collisions', 'monomer'))  # monomer: pool collides as Fe atoms, clusters: each FEk collides itself
+# Coagulation closure (one-way, monodisperse): seeds per mass phi from the estimate, minus coagulation at the
+# tracked particle's size; Fe in particles per mass psi = nucleated Fe + phi * growth of the tracked particle.
+# The tracked particle merges with an identical one at rate beta*N/2 (its expected size then follows Fe/N).
+coag_conf  = conf['nucleation'].get('coagulation') or {}
+coag_on    = bool(coag_conf.get('enabled', False))
+coag_enh   = float(coag_conf.get('enhancement', 1.0))         # kernel enhancement (van der Waals etc.); 0: integral depletion only
+coag_mode  = str(coag_conf.get('mode', 'mean'))               # mean: the particle takes in beta*N/2*dt of itself per step
+                                                              #       (expected growth, Fe and O carried as fractions);
+                                                              # stochastic: it doubles at rate beta*N/2 (large run-to-run spread)
+if coag_mode not in ('mean', 'stochastic'):
+    raise ValueError(f"nucleation.coagulation.mode: '{coag_mode}' is not one of ('mean', 'stochastic')")
 # Remaining variables read further in the code
 
 # Evaporation parameters
@@ -95,6 +132,21 @@ A_evap     = float(conf['evaporation']['A_evap'])              # Arrhenius fit p
 T_Aevap    = float(conf['evaporation']['T_Aevap'])             # Arrhenius fit activation temperature
 Evap_relax = float(conf['evaporation']['relax'])               # evaporation relaxation factor
 evap_sampling = str(conf['evaporation'].get('sampling', 'trunc'))  # trunc: int(ndot*dt) events (legacy), poisson: Poisson draw
+evap_model = str(conf['evaporation'].get('model', 'empirical'))  # empirical: Arrhenius fit (legacy), hk: Hertz-Knudsen + Kelvin
+# Hertz-Knudsen (as on the evap branch): Fe(g) from liquid Fe, FeO(g) from liquid FeO, weighted by the surface
+# fraction (well-mixed particle: 1-x and x, x = min(O/Fe, 1)); p_sat from G(gas, mechanism) - G(liquid, NASA7 below)
+hk_conf     = conf['evaporation'].get('hk') or {}
+hk_alpha    = float(hk_conf.get('alpha', 1.0))                 # evaporation coefficient (-)
+kelvin_mode = str(hk_conf.get('kelvin_mode', 'tolman'))        # cap: classical Kelvin at max(d_p, d_min); tolman: Khrabry et al. 2025 (Fe)
+d_min_K     = float(hk_conf.get('d_min_kelvin', 1.0e-9))       # m, classical Kelvin factor evaluated at max(d_p, d_min)
+tol_a, tol_b = float(hk_conf.get('tolman_a', -0.0021)), float(hk_conf.get('tolman_b', 5.46))  # N/m/K, N/m (MD fit)
+tol_Tmin, tol_Tmax = float(hk_conf.get('tolman_Tmin', 1600.0)), float(hk_conf.get('tolman_Tmax', 2400.0))  # K, fit range
+hk_spec = []                    # (gas name, sigma0 N/m, dsigma/dT N/m/K, T_sigma K, rho_liquid kg/m3, NASA7 [a1, a6, a7] const. C_p)
+# (liquid densities by default from particle.material.rho_liquid at O/Fe 0 and 1; a 'rho' given here overrides)
+for key, gname, dflt in (('Fe',  'FE',  dict(sigma=[1.92, -3.97e-4, 1811.0], rho=liquid_density(0.0), nasa_liquid=[5.53538332, -1274.28941, -29.4772271])),
+                         ('FeO', 'FEO', dict(sigma=[0.585, 0.0, 1650.0],      rho=liquid_density(1.0), nasa_liquid=[8.2022482, -3.3848615e4, -40.079129]))):
+    c = dict(dflt, **(hk_conf.get(key) or {}))
+    hk_spec.append((gname, *[float(v) for v in c['sigma']], float(c['rho']), [float(v) for v in c['nasa_liquid']]))
 
 # Particle energy bookkeeping (defaults reproduce the legacy model)
 en_conf      = conf.get('energy') or {}
@@ -106,23 +158,46 @@ oxide_OFe    = np.array(en_conf.get('oxide_OFe', [0.0, 1.0, 4.0/3.0, 1.5]), dtyp
 oxide_Hf     = np.array(en_conf.get('oxide_Hf', [0.0, -272.04, -373.63, -412.75]), dtype=float) * 1e3 / N_A  # J per Fe atom
 sigma_p      = float(en_conf.get('surface_energy', 0.0))       # particle surface energy (J/m^2), 0: bulk enthalpies only
 endo_barrier = bool(en_conf.get('endothermic_barrier', True))  # thermo: activation temperature at least the endothermicity
+# Melting (thermo only): equilibrium melting at T_m with latent heat L, both bulk values (per Fe atom, vs O/Fe)
+# scaled by (1 - d0/d) for the particle diameter d (no transition at d <= d0); molten fraction follows from the energy
+pc_conf  = en_conf.get('phase_change') or {}
+melt_on  = bool(pc_conf.get('enabled', False))
+melt_OFe = np.array(pc_conf.get('OFe', [0.0, 1.0, 4.0/3.0, 1.5]), dtype=float)
+melt_Tm  = np.array(pc_conf.get('T_m', [1811.0, 1650.0, 1870.0, 1870.0]), dtype=float)          # K
+melt_L   = np.array(pc_conf.get('L', [13.81, 24.06, 46.02, 46.02]), dtype=float) * 1e3 / N_A    # J per Fe atom
+melt_d0  = float(pc_conf.get('d0', 0.6e-9))                                                    # m
+if melt_on and energy_model != 'thermo':
+    raise ValueError("energy.phase_change needs energy.model: thermo")
+if len(melt_OFe) != len(melt_Tm) or len(melt_OFe) != len(melt_L) or melt_OFe[0] != 0.0 or np.any(np.diff(melt_OFe) <= 0):
+    raise ValueError("energy.phase_change: OFe must start at 0, increase, and match T_m and L in length")
 for key, val, ok in (('energy.model', energy_model, ('legacy', 'thermo')),
                      ('energy.accommodation', accom_model, ('legacy', 'rotational')),
                      ('particle.material.C_p_mode', C_p_mode, ('mass', 'atom')),
                      ('nucleation.pool_collisions', pool_coll, ('monomer', 'clusters')),
-                     ('evaporation.sampling', evap_sampling, ('trunc', 'poisson'))):
+                     ('evaporation.sampling', evap_sampling, ('trunc', 'poisson')),
+                     ('evaporation.model', evap_model, ('empirical', 'hk')),
+                     ('evaporation.hk.kelvin_mode', kelvin_mode, ('cap', 'tolman'))):
     if val not in ok:
         raise ValueError(f"{key}: '{val}' is not one of {ok}")
 if len(oxide_OFe) != len(oxide_Hf) or len(oxide_OFe) < 2 or np.any(np.diff(oxide_OFe) <= 0) or oxide_OFe[0] != 0.0:
     raise ValueError("energy.oxide_OFe must start at 0, increase, and match energy.oxide_Hf in length")
+print(f"Particle density: {dens_model}" + (f" (liquid {', '.join(f'O/Fe {o:g}: {r:.0f}' for o, r in zip(liq_OFe, liq_rho))} kg/m3)"
+      if dens_model == 'liquid' else f" ({rho_p_fe:.0f} -> {rho_p_fe2o3:.0f} kg/m3)") + f"; evaporation liquids: Fe {hk_spec[0][4]:.0f}, FeO {hk_spec[1][4]:.0f} kg/m3")
 print(f"Energy model: {energy_model}, accommodation: {accom_model}, C_p: {C_p_mode}, "
-      f"pool collisions: {pool_coll}, evaporation sampling: {evap_sampling}")
+      f"pool collisions: {pool_coll}, evaporation: {evap_model}"
+      + (f" (alpha {hk_alpha}, Kelvin {kelvin_mode})" if evap_model == 'hk' else f" (sampling {evap_sampling})")
+      + (f", phase change (d0 {melt_d0*1e9:g} nm)" if melt_on else ""))
 
 # Collision parameters and definitions
 class proto_SOI:        # Define the collision/reaction class
-    def __init__(self, name, shape, T_a, Hr, collision_type, star, addO, addFE, sc1, sc2, energy_mode="standard", Hr_surplus=0.0, accommod=1.0, products=None):
+    def __init__(self, name, shape, T_a, Hr, collision_type, star, addO, addFE, sc1, sc2, energy_mode="standard", Hr_surplus=0.0, accommod=1.0, products=None, share=1.0):
         self.name = name
-        self.products = list(products) if products is not None else None   # gas products (energy model thermo)
+        # gas products (energy model thermo): 'H2O', or 'H2:0.5' for a fractional amount per collision
+        self.products, self.product_coef = None, None
+        if products is not None:
+            self.products = [str(p).split(':')[0].strip() for p in products]
+            self.product_coef = [float(str(p).split(':')[1]) if ':' in str(p) else 1.0 for p in products]
+        self.share = share          # fraction of this species' collisions that go to this entry (e.g. H: reduction / recombination)
         self.shape = shape
         self.T_a = T_a
         self.Hr = Hr / N_A
@@ -192,6 +267,8 @@ for c in coll_defs:        # Read collision/reaction types
         sc1, sc2 = 0, 1
     elif c["collision_type"] == "etch":
         sc1, sc2 = 1, -1
+    elif c["collision_type"] == "recomb":      # surface recombination: no composition change, any surface site
+        sc1, sc2 = 1, 0
     elif c["collision_type"] == "elastic":
         sc1, sc2 = 0, 0
     else:
@@ -212,7 +289,8 @@ for c in coll_defs:        # Read collision/reaction types
             energy_mode=c.get('energy_mode', 'standard'),
             Hr_surplus=c.get('Hr_surplus', 0.0),
             accommod=c.get('accommod', 1.0),
-            products=c.get('products')
+            products=c.get('products'),
+            share=float(c.get('share', 1.0))
         ))
         print(f"Loaded collision: {c['name']} ({c['collision_type']})")
     except KeyError as e:
@@ -326,8 +404,15 @@ elif nucl_mode == 'add':
     f_X[metal_idx] = f_X_metal
 
 # Collision partners that make up the gas Fe pool, and the Fe atoms each carries (for the depletion)
-pool_idx = [metal_idx] + [s for s in range(n_species) if SOI[s].name in cluster_names]
-pool_w   = np.array([1.0 if s == metal_idx else SOI[s].addFE for s in pool_idx])
+# (the metal entry, which may hold lumped species, plus every other partner whose molecule carries Fe:
+#  FEk clusters, FeO, FeOH, Fe(OH)2 ...); all are depleted by the same fraction
+pool_idx, pool_w = [], []
+for s in range(n_species):
+    nfe = 1.0 if s == metal_idx else gas.species(SOI[s].name).composition.get('Fe', 0.0)
+    if nfe > 0.0 and s not in pool_idx and SOI[s].name.upper() not in [SOI[i].name.upper() for i in pool_idx]:
+        pool_idx.append(s); pool_w.append(nfe)
+pool_w = np.array(pool_w)
+print('Fe pool (depleted together): ' + ', '.join(f"{SOI[s].name} (x{w:g})" for s, w in zip(pool_idx, pool_w)))
 
 # Initialise vectors for thermo species data (taken usually from Cantera)
 W_g     = np.zeros(n_species)       # molar weight
@@ -356,7 +441,7 @@ def particle_mass(nFe, nO):
 
 def particle_radius(nFe, nO):
     pST = nO / nFe
-    rho = rho_p_fe - (rho_p_fe - rho_p_fe2o3) * pST / pST_max
+    rho = particle_density(pST)
     return (3.0 * (particle_mass(nFe, nO) / rho) / 4.0 / PI)**(1.0/3.0)
 
 def heat_capacity(nFe, nO):
@@ -364,6 +449,30 @@ def heat_capacity(nFe, nO):
     if C_p_mode == 'atom':
         return c_atom * (nFe + nO)
     return C_pMC * particle_mass(nFe, nO)
+
+def melt_state(nFe, nO):
+    ''' melting temperature (K) and latent heat of the whole particle (J): bulk values at its O/Fe
+        (flat beyond the table), scaled by (1 - d0/d); (0, 0) without phase change '''
+    if not melt_on:
+        return 0.0, 0.0
+    pST = nO / nFe
+    fac = max(0.0, 1.0 - melt_d0 / (2.0*particle_radius(nFe, nO)))
+    return np.interp(pST, melt_OFe, melt_Tm) * fac, nFe * np.interp(pST, melt_OFe, melt_L) * fac
+
+def temperature(E, nFe, nO, C):
+    ''' particle temperature from its energy E = C T + f Lam (f: molten fraction): solid below C T_m,
+        T = T_m while melting, liquid above C T_m + Lam '''
+    if melt_on:
+        Tm, Lam = melt_state(nFe, nO)
+        if Lam > 0.0 and E > C*Tm:
+            return Tm if E < C*Tm + Lam else (E - Lam) / C
+    return E / C
+
+def molten_fraction(E, nFe, nO, C):
+    Tm, Lam = melt_state(nFe, nO)
+    if Lam <= 0.0:
+        return 1.0                      # no transition (too small, or phase change off): liquid
+    return min(max((E - C*Tm) / Lam, 0.0), 1.0)
 
 def formation_enthalpy(nFe, nO):
     ''' Formation enthalpy of Fe_nFe O_nO at T_ref (J), relative to Fe(s) and O2(g): bulk Fe/FeO/Fe3O4/Fe2O3,
@@ -384,8 +493,43 @@ def reaction_heat(s, nFe0, nO0, nFe1, nO1, T):
     ''' Heat released into the particle by collision s that turns Fe_nFe0 O_nO0 into Fe_nFe1 O_nO1:
         enthalpy of the incident gas molecule minus the gas products minus the change of the particle
         formation enthalpy, all at the particle temperature (the molecule is accommodated beforehand) '''
-    Q = h_gas(SOI[s].name, T) - sum(h_gas(p, T) for p in SOI[s].products)
+    Q = h_gas(SOI[s].name, T) - sum(c*h_gas(p, T) for p, c in zip(SOI[s].products, SOI[s].product_coef))
     return Q - (formation_enthalpy(nFe1, nO1) - formation_enthalpy(nFe0, nO0))
+
+# Hertz-Knudsen evaporation of Fe(g) and FeO(g)
+hk_mass = [gas.molecular_weights[gas.species_index(sp[0])] * 1e-3 / N_A for sp in hk_spec]   # kg per molecule
+
+def hk_liquid_gh(nasa, T):
+    ''' liquid enthalpy and Gibbs energy (J per molecule) from constant-C_p NASA7 [a1, a6, a7] '''
+    a1, a6, a7 = nasa
+    h = k_B * (a1*T + a6)
+    return h, h - T * k_B * (a1*mt.log(T) + a7)
+
+def kelvin_tolman(T, R, sig, m, rho):
+    ''' discrete Kelvin factor with the Tolman-corrected surface tension (Khrabry et al. 2025, Eq. 7, 15-17, Fe MD fit) '''
+    Tt  = min(max(T, tol_Tmin), tol_Tmax)
+    dr  = (tol_a*Tt + tol_b) / (-0.00152*Tt + 4.54)            # delta_T / r_W
+    r_W = (3.0*m / (4.0*PI*rho))**(1.0/3.0)                    # Wigner-Seitz radius (m)
+    i   = max((R / r_W)**3, 2.0)                               # atoms of a pure particle of this radius
+    Es  = lambda n: sig/(1.0 + 2.0*dr*n**(-1.0/3.0)) * 4.0*PI*r_W**2 * (n**(2.0/3.0) - 1.0)
+    return mt.exp((Es(i) - Es(i-1.0)) / (k_B*T))
+
+def hk_rates(T, R, nFe, nO):
+    ''' gross evaporation rates (1/s) of Fe(g) and FeO(g); the reverse (condensation) is the sticking collision '''
+    T = min(max(T, 1000.0), 5000.0)                            # range of the NASA fits
+    x = min(nO / nFe, 1.0)                                     # FeO fraction of the (well-mixed) surface
+    rates = []
+    for w, (gname, s0, ds, Ts, rho, nasa), m in zip((1.0 - x, x), hk_spec, hk_mass):
+        th = gas_species[gas.species_index(gname)].thermo
+        g_gas = (th.h(T) - T*th.s(T)) / 1e3 / N_A
+        p_sat = th.reference_pressure * mt.exp(-(g_gas - hk_liquid_gh(nasa, T)[1]) / (k_B*T))
+        sig = s0 + ds*(T - Ts)                                 # flat-surface tension (N/m)
+        if kelvin_mode == 'tolman' and gname == 'FE':
+            K = kelvin_tolman(T, R, sig, m, rho)
+        else:
+            K = mt.exp(4.0*sig*(m/rho) / (max(2.0*R, d_min_K)*k_B*T))
+        rates.append(w * hk_alpha * p_sat * K / mt.sqrt(2.0*PI*m*k_B*T) * 4.0*PI*R**2)
+    return rates
 
 if energy_model == 'thermo':
     # every reactive collision needs its gas products, and the elements must balance
@@ -397,9 +541,9 @@ if energy_model == 'thermo':
         bal = dict(gas.species(SOI[s].name).composition)
         bal['Fe'] = bal.get('Fe', 0.0) - SOI[s].addFE
         bal['O']  = bal.get('O', 0.0)  - SOI[s].addO
-        for p in SOI[s].products:
+        for p, cf in zip(SOI[s].products, SOI[s].product_coef):
             for el, n in gas.species(p).composition.items():
-                bal[el] = bal.get(el, 0.0) - n
+                bal[el] = bal.get(el, 0.0) - cf*n
         if any(abs(v) > 1e-9 for v in bal.values()):
             raise ValueError(f"energy.model thermo: collision {SOI[s].name} -> {SOI[s].products} "
                              f"(addFE {SOI[s].addFE}, addO {SOI[s].addO}) does not balance: {bal}")
@@ -425,14 +569,24 @@ M_red   = np.zeros(n_species)          # particle-gas molecule reduced mass
 M_pMC   = ni_FE_pMC * M_g[metal_idx] + ni_O_pMC * M_g[oxi_idx]  # total mass of the particle based on number of atoms
 C_tot   = heat_capacity(ni_FE_pMC, ni_O_pMC)                    # particle heat capacity (J/K)
 E_pMC   = C_tot * T_pMC                                         # particle internal energy
+if melt_on and T_pMC > melt_state(ni_FE_pMC, ni_O_pMC)[0]:      # starts molten above its melting point
+    E_pMC += melt_state(ni_FE_pMC, ni_O_pMC)[1]
 pST_pMC = ni_O_pMC/ni_FE_pMC                                    # particle stoichiometry O/FE
-rho_pMC = rho_p_fe - (rho_p_fe - rho_p_fe2o3)*pST_pMC/pST_max   # stoichiometry weighted particle density
+rho_pMC = particle_density(pST_pMC)   # stoichiometry weighted particle density
 R_pMC   = (3.0*(M_pMC/rho_pMC)/4.0/PI)**(1.0/3.0)               # particle radius
 
 # Collision counters
 n_ell = 0               # total number of elastic collisions
 n_ine = 0               # total number of inelastic collisions
+n_coll = 0              # total number of collisions
 n_rejected = 0          # reactions rejected because the particle lacked the energy (energy model thermo)
+phi = psi = None        # coagulation closure: seeds and Fe atoms in particles, per kg of gas
+phi_src_max = psi_src_max = 0.0
+nFe_last = None
+n_coag = 0
+acc_Fe = acc_O = 0.0    # coagulation (mean): Fe and O atoms taken in from other particles, not yet whole
+dt_last = 0.0           # previous MC time step (coagulation)
+t_phase = [0.0, 0.0, 0.0]   # time solid, melting (at T_m), liquid (phase change)
 count_ell = 0           # currently not in use, but later for reduced output
 
 # Record computation real time arrays (after progressing by 1 mm along the centreline)
@@ -479,18 +633,63 @@ while (z<z_max):
     n_FE_seeds = np.interp(z, f_z_nucl, ni_mono)    # Seeds
     n_FE_nucl  = np.interp(z, f_z_nucl, fe_nucl)    # Fe atoms that went into the seeds when they nucleated
     
-    # Set current gas state (to get correct thermo data)
-    gas.TP = T_g, P_g
     
     # Update gas metal concentration (Fe depletion/coupling): Fe in the nuclei plus the growth
     # of every seed, assumed equal to the growth of the tracked particle (monodisperse)
     Fe_depl = n_FE_nucl + n_FE_seeds * max(ni_FE_pMC - ni_FE_init, 0)
+    if coag_on:
+        rho_g = np.interp(t, f_time, f_rho)
+        if phi is None:
+            phi, psi = n_FE_seeds / rho_g, n_FE_nucl / rho_g
+            phi_src_max, psi_src_max = phi, psi
+        else:
+            psi = max(psi + phi * (ni_FE_pMC - nFe_last), 0.0)         # growth (or loss) of every existing particle
+            d_phi = max(n_FE_seeds / rho_g - phi_src_max, 0.0)         # new seeds and the Fe they took
+            d_psi = max(n_FE_nucl / rho_g - psi_src_max, 0.0)
+            phi_src_max += d_phi; psi_src_max += d_psi
+            phi += d_phi; psi += d_psi
+        N_p = phi * rho_g
+        if coag_enh > 0.0 and N_p > 0.0:
+            beta = coag_enh * 4.0*PI*R_pMC**2 * mt.sqrt(16.0*k_B*T_g / (PI*M_pMC))   # free-molecular, equal spheres
+            # the tracked particle merges with an identical one (before this step's collision)
+            g = 0.5*beta*N_p*dt_last                                    # expected relative growth by coagulation
+            if coag_mode == 'mean':
+                acc_Fe += g*ni_FE_pMC; acc_O += g*ni_O_pMC
+                dFe = int(acc_Fe)
+                dO  = int(acc_O) if dFe > 0 else 0                      # O comes in with its Fe (whole atoms)
+            else:
+                dFe, dO = (ni_FE_pMC, ni_O_pMC) if random() < 1.0 - mt.exp(-g) else (0, 0)
+            if ni_FE_pMC < 100000 and dFe > 0:
+                if coag_mode == 'mean':
+                    acc_Fe -= dFe; acc_O -= dO
+                nFe0, nO0, C0 = ni_FE_pMC, ni_O_pMC, C_tot
+                f0, Lam0 = (molten_fraction(E_pMC, nFe0, nO0, C0), melt_state(nFe0, nO0)[1]) if melt_on else (0.0, 0.0)
+                ni_FE_pMC, ni_O_pMC = nFe0 + dFe, nO0 + dO
+                M_pMC  = ni_FE_pMC * M_g[metal_idx] + ni_O_pMC * M_g[oxi_idx]
+                pST_pMC = ni_O_pMC / ni_FE_pMC
+                rho_pMC = particle_density(pST_pMC)
+                R_pMC = (3.0*(M_pMC/rho_pMC)/4.0/PI)**(1.0/3.0)
+                C_tot = heat_capacity(ni_FE_pMC, ni_O_pMC)
+                # the matter taken in comes from particles at the same temperature: its sensible energy C*T
+                E_pMC += (C_tot - C0) * T_pMC
+                if melt_on:                                             # ... and the same molten fraction
+                    E_pMC += f0 * (melt_state(ni_FE_pMC, ni_O_pMC)[1] - Lam0)
+                if energy_model == 'thermo':                            # formation enthalpy released on coalescence
+                    # (other particle(s) of the same composition; surface energy if sigma_p > 0)
+                    E_pMC += formation_enthalpy(dFe, dO) + formation_enthalpy(nFe0, nO0) - formation_enthalpy(ni_FE_pMC, ni_O_pMC)
+                T_pMC = temperature(E_pMC, ni_FE_pMC, ni_O_pMC, C_tot)
+                n_coag += 1
+                outstr = f"{t:1.8e}, {z:1.8e}, {T_g:6.1f}, {T_pMC:6.1f}, {R_pMC*2:1.5e}, {M_pMC:1.5e}, {pST_pMC:4.3f}, {n_ine:6d}, {n_ell:6d}, {n_coll:6d}, {ni_FE_pMC:5d}, {ni_O_pMC:5d}, {'PP':3s}, {'cg':3s}, {T_pMC:6.1f}"
+                print(outstr)
+                MC_file.write(outstr+'\n')
+            phi = phi / (1.0 + 0.5*beta*phi*rho_g*dt_last)              # dN/dt = -beta N^2 / 2 (implicit)
+            N_p = phi * rho_g
+        nFe_last = ni_FE_pMC
+        Fe_depl = psi * rho_g
     
     for s in range(len(SOI)):
-        s_SOI    = gas.species_index(SOI[s].name)               # species name
         X_g[s]   = np.interp(t, f_time, f_X[s])                 # species mol. frac.
         n_g[s]   = P_g / T_g / k_B * X_g[s]                     # convert to no. of molecules
-        cp_g[s]  = gas.species(s_SOI).thermo.cp(T_g) / W_g[s]   # specific heat
     # Remove the depleted Fe from the pool, every pool species by the same fraction (cannot go negative)
     n_pool = np.dot(pool_w, n_g[pool_idx])
     n_g[pool_idx] *= max(1.0 - Fe_depl / n_pool, 0.0) if n_pool > 0.0 else 0.0
@@ -518,10 +717,14 @@ while (z<z_max):
     #''''''''''''''''''''''''''''''''''''
     for s in range(len(SOI)):
         M_red[s] = (M_pMC * M_g[s]) / (M_pMC + M_g[s])    # Particle-gas molec. reduced mass
-        f_pg[s]   = n_g[s] * PI * (R_pMC + s_g[s])**2 * (8.0*k_B*T_g/PI/M_red[s])**0.5   # species collision frequency
+        f_pg[s]   = SOI[s].share * n_g[s] * PI * (R_pMC + s_g[s])**2 * (8.0*k_B*T_g/PI/M_red[s])**0.5   # species collision frequency
     f_cum = sum(f_pg)                                   # Cumulative collision frequency (of any species molecule)        
     dt_av = 1.0/f_cum                                   # Collision characteristic time (average)
     dt = -np.log(max(random(), 1.0e-7)) * dt_av         # MC time step (derived from Poisson distribution)
+    dt_last = dt                                        # coagulation acts over the previous step at the next one
+    if melt_on:
+        fm = molten_fraction(E_pMC, ni_FE_pMC, ni_O_pMC, C_tot)
+        t_phase[0 if fm <= 0.0 else (2 if fm >= 1.0 else 1)] += dt
 
     # computed averaged collision event: how many theoretical collision events of each species would happen within current timestep?
     for s in range(len(SOI)):
@@ -564,7 +767,7 @@ while (z<z_max):
         E_pMC += -k_B*(2.0*(T_pMC - T_gm) + 0.5*rot_dof[s]*(T_pMC - T_g)) * SOI[s].accommod
     else:
         E_pMC += -(4+SOI[s].shape)*0.5*k_B*(T_pMC - T_gm) * SOI[s].accommod  # Particle energy change (equilibration with gas molecule)
-    T_pMC = E_pMC / C_tot                                                   # Updated particle temperature
+    T_pMC = temperature(E_pMC, ni_FE_pMC, ni_O_pMC, C_tot)                                                   # Updated particle temperature
  
     #''''''''''''''''''''''''''''''''''''
     # Determine collision partner at the particle surface (random process)
@@ -589,7 +792,8 @@ while (z<z_max):
             nFe1, nO1 = ni_FE_pMC + SOI[s].addFE, ni_O_pMC + SOI[s].addO
             Q_r = reaction_heat(s, ni_FE_pMC, ni_O_pMC, nFe1, nO1, T_pMC)
             if endo_barrier:                        # detailed balance: barrier >= endothermicity
-                T_a_eff = max(T_a_eff, -Q_r / k_B)
+                # the test T_cur > T_a means E = 1.5 k_B T_cur > 1.5 k_B T_a, so the energy barrier is 1.5 k_B T_a
+                T_a_eff = max(T_a_eff, -Q_r / (1.5*k_B))
             # the particle must hold the energy an endothermic reaction takes
             energy_ok = E_pMC + Q_r + (heat_capacity(nFe1, nO1) - C_tot)*T_ref > 0.0
 
@@ -610,7 +814,7 @@ while (z<z_max):
             n_coll = n_ine+n_ell
             M_pMC  = ni_FE_pMC * M_g[metal_idx] + ni_O_pMC * M_g[oxi_idx]   # compute new mass of particle
             pST_pMC = ni_O_pMC/ni_FE_pMC                                    # compute new particle stoichiometry    
-            rho_pMC = rho_p_fe - (rho_p_fe - rho_p_fe2o3)*pST_pMC/pST_max   # compute new particle density
+            rho_pMC = particle_density(pST_pMC)   # compute new particle density
             R_pMC = (3.0*(M_pMC/rho_pMC)/4.0/PI)**(1.0/3.0)                 # compute new particle radius
             C_tot = heat_capacity(ni_FE_pMC, ni_O_pMC)                      # new particle heat capacity
             if energy_model == 'thermo':
@@ -620,7 +824,7 @@ while (z<z_max):
                 if keep_T:
                     E_pMC *= C_tot / C0                                     # added/removed atoms at T_p
                 E_pMC += SOI[s].get_energy(pST_rat, pST_max)                # compute new particle energy (depending on the selected mode)
-            T_pMC = E_pMC / C_tot                                           # compute new particle temperature
+            T_pMC = temperature(E_pMC, ni_FE_pMC, ni_O_pMC, C_tot)                                           # compute new particle temperature
             # output
             outstr = f"{t:1.8e}, {z:1.8e}, {T_g:6.1f}, {T_pMC:6.1f}, {R_pMC*2:1.5e}, {M_pMC:1.5e}, {pST_pMC:4.3f}, {n_ine:6d}, {n_ell:6d}, {n_coll:6d}, {ni_FE_pMC:5d}, {ni_O_pMC:5d}, {SOI[s].name:3s}, {star:3s}, {Tbefore_pMC:6.1f}"
             print(outstr)
@@ -659,8 +863,46 @@ while (z<z_max):
     #''''''''''''''''''''''''''''''''''''
     # Evaporation process (if particle is hot enough and has enough material to evaporate)
     #''''''''''''''''''''''''''''''''''''
-    if (ni_O_pMC > 5 and ni_FE_pMC > 5):
-        T_pMC = E_pMC / C_tot
+    if evap_model == 'hk' and ni_FE_pMC > 8:
+        T_pMC = temperature(E_pMC, ni_FE_pMC, ni_O_pMC, C_tot)
+        r_ev = hk_rates(T_pMC, R_pMC, ni_FE_pMC, ni_O_pMC)
+        n_ev = np.random.poisson(sum(r_ev) * dt)               # events in dt (rates at the start of dt)
+        while n_ev > 0 and ni_FE_pMC > 8:
+            r_ev = hk_rates(T_pMC, R_pMC, ni_FE_pMC, ni_O_pMC)  # channel split for the current particle
+            if sum(r_ev) <= 0.0:
+                break
+            k = 0 if random() < r_ev[0] / sum(r_ev) else 1      # 0: Fe(g), 1: FeO(g)
+            if k == 1 and ni_O_pMC < 1:
+                break
+            gname = hk_spec[k][0]
+            nFe0, nO0, C0 = ni_FE_pMC, ni_O_pMC, C_tot
+            nFe1, nO1 = nFe0 - 1, nO0 - k
+            if energy_model == 'thermo':
+                # the molecule leaves at T_p: minus its enthalpy, minus the change of the particle formation enthalpy
+                dE_ev = (-h_gas(gname, T_pMC) - (formation_enthalpy(nFe1, nO1) - formation_enthalpy(nFe0, nO0))
+                         + (heat_capacity(nFe1, nO1) - C0)*T_ref)
+            else:
+                # legacy energy: the leaving atoms take their sensible energy, plus the vaporisation enthalpy (liquid)
+                dE_ev = (E_pMC * (heat_capacity(nFe1, nO1)/C0 - 1.0)
+                         - (h_gas(gname, T_pMC) - hk_liquid_gh(hk_spec[k][5], T_pMC)[0]))
+            if E_pMC + dE_ev <= 0.0:                            # not enough energy left for this evaporation
+                break
+            ni_FE_pMC, ni_O_pMC = nFe1, nO1
+            star = 'ev'
+            M_pMC  = ni_FE_pMC * M_g[metal_idx] + ni_O_pMC * M_g[oxi_idx]
+            pST_pMC = ni_O_pMC / ni_FE_pMC
+            rho_pMC = particle_density(pST_pMC)
+            R_pMC = (3.0*(M_pMC/rho_pMC)/4.0/PI)**(1.0/3.0)
+            C_tot = heat_capacity(ni_FE_pMC, ni_O_pMC)
+            E_pMC += dE_ev                                      # evaporative cooling (no T clamp)
+            T_pMC = temperature(E_pMC, ni_FE_pMC, ni_O_pMC, C_tot)
+            outstr = f"{t:1.8e}, {z:1.8e}, {T_g:6.1f}, {T_pMC:6.1f}, {R_pMC*2:1.5e}, {M_pMC:1.5e}, {pST_pMC:4.3f}, {n_ine:6d}, {n_ell:6d}, {n_coll:6d}, {ni_FE_pMC:5d}, {ni_O_pMC:5d}, {gname:3s}, {star:3s}, {Tbefore_pMC:6.1f}"
+            print(outstr)
+            MC_file.write(outstr+'\n')
+            n_ev -= 1
+
+    if evap_model == 'empirical' and (ni_O_pMC > 5 and ni_FE_pMC > 5):
+        T_pMC = temperature(E_pMC, ni_FE_pMC, ni_O_pMC, C_tot)
         ndot_FEO = A_evap * mt.exp(-T_Aevap/T_pMC) * N_A * 4.0*PI*R_pMC**2.0 * Evap_relax
         if evap_sampling == 'poisson':
             n_FEO = np.random.poisson(ndot_FEO * dt)    # events in dt (the rate at the start of dt)
@@ -681,12 +923,12 @@ while (z<z_max):
             star = 'ev'
             M_pMC  = ni_FE_pMC * M_g[metal_idx] + ni_O_pMC * M_g[oxi_idx] # compute new mass of particle
             pST_pMC = ni_O_pMC / ni_FE_pMC
-            rho_pMC = rho_p_fe - (rho_p_fe - rho_p_fe2o3)*pST_pMC/pST_max
+            rho_pMC = particle_density(pST_pMC)
             R_pMC = (3.0*(M_pMC/rho_pMC)/4.0/PI)**(1.0/3.0)
             C_tot = heat_capacity(ni_FE_pMC, ni_O_pMC)
             if energy_model == 'thermo':
                 E_pMC += dE_ev
-                T_pMC = E_pMC / C_tot
+                T_pMC = temperature(E_pMC, ni_FE_pMC, ni_O_pMC, C_tot)
             else:
                 if keep_T:
                     E_pMC *= C_tot / C0
@@ -722,12 +964,16 @@ while (z<z_max):
         MC_file.close()
         CompTime_file.close()
         print(f'reactions rejected for lack of particle energy: {n_rejected}')
+        if melt_on: print(f'phase: solid {t_phase[0]/max(sum(t_phase),1e-300)*100:.1f} %, melting {t_phase[1]/max(sum(t_phase),1e-300)*100:.1f} %, liquid {t_phase[2]/max(sum(t_phase),1e-300)*100:.1f} % of the time')
+        if coag_on: print(f'coagulation: {n_coag} merges of the tracked particle, final N_p {phi*np.interp(t, f_time, f_rho):.3e} 1/m3 vs seed estimate {n_FE_seeds:.3e} 1/m3')
         print('computed vs counted collisions')
         for s in range(len(SOI)):
             print(int(SOI[s].coll_comp), SOI[s].coll_count)
         exit()
 
 print(f'reactions rejected for lack of particle energy: {n_rejected}')
+if melt_on: print(f'phase: solid {t_phase[0]/max(sum(t_phase),1e-300)*100:.1f} %, melting {t_phase[1]/max(sum(t_phase),1e-300)*100:.1f} %, liquid {t_phase[2]/max(sum(t_phase),1e-300)*100:.1f} % of the time')
+if coag_on: print(f'coagulation: {n_coag} merges of the tracked particle, final N_p {phi*np.interp(t, f_time, f_rho):.3e} 1/m3 vs seed estimate {n_FE_seeds:.3e} 1/m3')
 print('computed vs counted collisions')
 for s in range(len(SOI)):
     print(int(SOI[s].coll_comp), SOI[s].coll_count)

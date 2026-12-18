@@ -24,11 +24,11 @@ import nuclest
 import nuclkin
 
 
-def run_methods(fl, pool, n_crit, diameters, mechanism):
+def run_methods(fl, pool, n_crit, diameters, mechanism, n_seed=8):
     d = nuclkin.cluster_diameters(pool, diameters, mechanism)
     methods = {
-        'CNT, S from pool (default)': nuclest.cnt_rates(fl, pool, 'sum'),
-        'CNT, S from FE only': nuclest.cnt_rates(fl, pool, 'monomer'),
+        'CNT, S from pool (default)': nuclest.cnt_rates(fl, pool, 'sum', 'merge', n_seed),
+        'CNT, S from FE only': nuclest.cnt_rates(fl, pool, 'monomer', 'merge', n_seed),
         'kinetic, with condensation (default)': nuclkin.kinetic_rates(fl, pool, d, n_crit, True, False),
         'kinetic, no condensation': nuclkin.kinetic_rates(fl, pool, d, n_crit, False, False),
     }
@@ -53,11 +53,15 @@ def main():
         conf = nc.load_conf()
         est = nc.estimator_conf(conf)
         pool, n_crit, diameters = nc.fe_pool(conf), est['n_crit'], est['diameters']
+        n_seed = int(conf['particle']['initial']['n_Fe'])
+        nuclest.set_liquid_density(nc.liquid_fe_density(conf))
+        nuclkin.set_fe_density(nc.liquid_fe_density(conf))
     else:
         pool, n_crit, diameters = list(nc.DEFAULT_POOL), 8, 'mechanism'
+        n_seed = 8
     fl = nc.load_flame(args.flame)
     x, xm = fl['grid'], fl['grid'] * 1e3
-    res = run_methods(fl, pool, n_crit, diameters, args.mechanism)
+    res = run_methods(fl, pool, n_crit, diameters, args.mechanism, n_seed)
     print(f'kinetic cluster diameters: {diameters}' + (f' ({args.mechanism})' if diameters == 'mechanism' else ''))
     n_prof = nc.pool_profile(fl, pool)
 

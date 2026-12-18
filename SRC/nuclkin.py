@@ -32,7 +32,12 @@ import numpy as np
 
 import nucl_common as nc
 
-v1_bulk = nc.m1_Fe / nc.rho_Fe          # volume of one Fe atom in bulk Fe
+v1_bulk = nc.m1_Fe / nc.rho_Fe          # volume of one Fe atom in liquid Fe (set_fe_density)
+
+
+def set_fe_density(rho):
+    global v1_bulk
+    v1_bulk = nc.m1_Fe / rho
 
 
 def bulk_diameter(n_atoms):
@@ -114,6 +119,7 @@ def main():
     conf = nc.load_conf()
     est = nc.estimator_conf(conf)
     pool = nc.fe_pool(conf)
+    set_fe_density(nc.liquid_fe_density(conf))
     d = cluster_diameters(pool, est['diameters'], cv.get('yaml_file'))
 
     fl = nc.load_flame(f'{case}_results/{case}-cantera.csv')
